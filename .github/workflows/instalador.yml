@@ -1,0 +1,76 @@
+name: Gerar e testar instalador
+on:
+  push:
+    branches: ['release/v10.2.4']
+    paths: ['.github/workflows/instalador.yml']
+permissions:
+  contents: write
+jobs:
+  verificar:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Conferir instalador anterior e estrutura do Electron
+        shell: pwsh
+        run: |
+          Invoke-WebRequest 'https://github.com/enfnewtonmiyoshi-stack/saude-primaria-releases/releases/download/v10.2.3/NM-Hub-Gestao-DCNTs-Setup-10.2.3.exe' -OutFile base.exe
+          if ((Get-FileHash base.exe).Hash -ne '8bcefc25620d84a54faf38b753f9486bba0ee3a816a788d8ffbece6b74bc21f5') { throw 'SHA256 incorreto' }
+          7z x base.exe '-oextracted' 'app-*.7z' -r -y
+          $ar = Get-ChildItem extracted -Recurse -Filter 'app-*.7z' | Select-Object -First 1
+          if (!$ar) { throw 'Pacote ausente' }
+          7z x $ar.FullName '-oapp' -y
+          python rebuild.py app/resources/app.asar 10.2.4
+          if ($LASTEXITCODE -or (Get-FileHash app/resources/app.asar).Hash -ne 'd76f680f0d529b0ceb52412ad8d42c93e3fb488f55bbd16f7802be4500dcc3c5') {throw 'Pacote incorreto'}
+      - name: Preparar instalador do Windows
+        shell: pwsh
+        run: |
+          npm install --ignore-scripts --no-audit --no-fund --no-save rcedit@4.0.1 app-builder-bin@4.0.0
+          if ($LASTEXITCODE) { throw 'Dependências' }
+          node -e "require('rcedit')('app/NM Hub - Gestão DCNTs.exe',{'file-version':'10.2.4','product-version':'10.2.4'})"
+          if ($LASTEXITCODE) {throw 'Versão'}
+          Get-ChildItem app -File -Recurse | ForEach-Object { 'Delete "$INSTDIR\' + [IO.Path]::GetRelativePath("$PWD\app",$_.FullName) + '"' } | Set-Content files.nsh -Encoding utf8BOM
+          & 'C:/Program Files (x86)/NSIS/makensis.exe' /INPUTCHARSET UTF8 /V2 setup.nsi
+          if ($LASTEXITCODE) {throw 'NSIS'}
+      - name: Testar atualização, instalação limpa e preservação dos dados
+        shell: pwsh
+        run: |
+          function Install-Test($file) {
+            $proc=Start-Process $file -ArgumentList '/S' -Wait -PassThru
+            if ($proc.ExitCode) { throw "Instalação falhou $file" }
+          }
+          $dir="$env:LOCALAPPDATA\Programs\saude-primaria-desktop"
+          $test="$dir\resources\dados\teste.txt"
+          function Confirm-Test {
+            if ((Get-FileHash "$dir\resources\app.asar").Hash -ne 'd76f680f0d529b0ceb52412ad8d42c93e3fb488f55bbd16f7802be4500dcc3c5') {throw 'ASAR incorreto'}
+            if ((Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\e75faa00-7583-5689-b2d0-9a93c91b74f4').DisplayVersion -ne '10.2.4') {throw 'Registro incorreto'}
+            if (!(Test-Path "$dir\NM Hub - Gestão DCNTs.exe")) {throw 'Executável ausente'}
+          }
+          Install-Test '.\base.exe'
+          New-Item "$dir\resources\dados" -ItemType Directory -Force
+          Set-Content $test 'controle'
+          Install-Test '.\NM-Hub-Gestao-DCNTs-Setup-10.2.4.exe'
+          Confirm-Test
+          if ((Get-Content $test) -ne 'controle') {throw 'Dados alterados'}
+          Move-Item $dir "$dir.old"
+          Install-Test '.\NM-Hub-Gestao-DCNTs-Setup-10.2.4.exe'
+          Confirm-Test
+          if (Test-Path "$dir\resources\dados") {throw 'Dados indevidos'}
+          Write-Host "Instalações validadas"
+      - name: Gerar manifesto de atualização e mapa de blocos
+        shell: pwsh
+        run: |
+          $exe='NM-Hub-Gestao-DCNTs-Setup-10.2.4.exe'
+          $builder=node -p "require('app-builder-bin').appBuilderPath"
+          & $builder blockmap --input $exe --output "$exe.blockmap"
+          if ($LASTEXITCODE -or !(Test-Path "$exe.blockmap")) {throw 'Mapa de blocos'}
+          $sha=[Convert]::ToBase64String([Security.Cryptography.SHA512]::HashData([IO.File]::ReadAllBytes("$PWD\$exe")))
+          @("version: 10.2.4","files:","  - url: $exe","    sha512: $sha","    size: $((Get-Item $exe).Length)","path: $exe","sha512: $sha","releaseDate: '$([DateTime]::UtcNow.ToString('o'))'") | Set-Content latest.yml -Encoding utf8
+      - name: Publicar versão validada
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          gh release create v10.2.4 NM-Hub-Gestao-DCNTs-Setup-10.2.4.exe NM-Hub-Gestao-DCNTs-Setup-10.2.4.exe.blockmap latest.yml --target "$env:GITHUB_SHA" --title "NM Hub - Gestão DCNTs 10.2.4" --notes "Novo painel, filtros por equipe e microárea, exportação Excel e revisão dos prazos de pé diabético. Confira as classificações anteriores sinalizadas para revisão. Faça backup e feche o programa no servidor antes de atualizar." --latest
