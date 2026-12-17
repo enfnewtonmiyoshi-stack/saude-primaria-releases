@@ -1,0 +1,22 @@
+name: Verificar base do instalador
+on:
+  push:
+    branches: ['release/v10.2.4']
+    paths: ['.github/workflows/verificar-base.yml']
+permissions:
+  contents: read
+jobs:
+  verificar:
+    runs-on: windows-2022
+    steps:
+      - name: Conferir instalador anterior e estrutura do Electron
+        shell: pwsh
+        run: |
+          Invoke-WebRequest 'https://github.com/enfnewtonmiyoshi-stack/saude-primaria-releases/releases/download/v10.2.3/NM-Hub-Gestao-DCNTs-Setup-10.2.3.exe' -OutFile base.exe
+          if ((Get-FileHash base.exe).Hash -ne '8bcefc25620d84a54faf38b753f9486bba0ee3a816a788d8ffbece6b74bc21f5') { throw 'SHA256 incorreto' }
+          7z x base.exe '-oextracted' 'app-*.7z' -r -y
+          $ar = Get-ChildItem extracted -Recurse -Filter 'app-*.7z' | Select-Object -First 1
+          if (!$ar) { throw 'Pacote ausente' }
+          7z x $ar.FullName '-oapp' -y
+          Get-ChildItem app/resources | Select-Object Name,Length
+          Get-FileHash app/resources/app.asar
